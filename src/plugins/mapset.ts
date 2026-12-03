@@ -42,6 +42,7 @@ export function enableMapSet() {
 				parent_: parent,
 				scope_: parent ? parent.scope_ : getCurrentScope()!,
 				modified_: false,
+				finalizing_: false,
 				finalized_: false,
 				copy_: undefined,
 				assigned_: undefined,
@@ -124,7 +125,7 @@ export function enableMapSet() {
 			const state: MapState = this[DRAFT_STATE]
 			assertUnrevoked(state)
 			const value = latest(state).get(key)
-			if (state.finalized_ || !isDraftable(value)) {
+			if (state.finalized_ || state.finalizing_ || !isDraftable(value)) {
 				return value
 			}
 			if (value !== state.base_.get(key)) {
@@ -221,6 +222,7 @@ export function enableMapSet() {
 				parent_: parent,
 				scope_: parent ? parent.scope_ : getCurrentScope()!,
 				modified_: false,
+				finalizing_: false,
 				finalized_: false,
 				copy_: undefined,
 				base_: target,

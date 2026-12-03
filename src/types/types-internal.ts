@@ -28,6 +28,9 @@ export interface ImmerBaseState {
 	parent_?: ImmerState
 	scope_: ImmerScope
 	modified_: boolean
+	// True while `current()` is taking a snapshot of this draft.
+	// Reads return raw values instead of creating child proxies.
+	finalizing_: boolean
 	finalized_: boolean
 	isManual_: boolean
 	assigned_: Map<any, boolean> | undefined

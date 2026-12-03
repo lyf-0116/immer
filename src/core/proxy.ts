@@ -65,7 +65,9 @@ export function createProxyProxy<T extends Objectish>(
 		scope_: parent ? parent.scope_ : getCurrentScope()!,
 		// True for both shallow and deep changes.
 		modified_: false,
-		// Used during finalization.
+		// True while `current()` is snapshotting this draft.
+		finalizing_: false,
+		// True once the draft has been finalized by the producer.
 		finalized_: false,
 		// Track which properties have been assigned (true) or deleted (false).
 		// actually instantiated in `prepareCopy()`
@@ -132,6 +134,7 @@ export const objectTraps: ProxyHandler<ProxyState> = {
 		const value = source[prop]
 		if (
 			state.finalized_ ||
+			state.finalizing_ ||
 			value === null ||
 			(typeof value !== "object" && typeof value !== "function") ||
 			!isDraftable(value)

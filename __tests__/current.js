@@ -8,10 +8,12 @@ import {
 	produce,
 	original,
 	freeze,
-	enableMapSet
+	enableMapSet,
+	enablePatches
 } from "../src/immer"
 
 enableMapSet()
+enablePatches()
 
 runTests("proxy", true)
 
@@ -215,6 +217,55 @@ function runTests(name) {
 				expect(c).toEqual(new Set([1, 2]))
 				expect(c).toBeInstanceOf(Set)
 			})
+		})
+
+		it("resets snapshot state when traversal throws so finalize and patches still run", () => {
+			const base = {a: {x: 1}, b: 2}
+			const patches = []
+			let explode = true
+			const next = produce(
+				base,
+				draft => {
+					draft.a.x = 2
+					draft.bad = {
+						get y() {
+							if (explode) throw new Error("boom during snapshot")
+							return 0
+						}
+					}
+					expect(() => current(draft)).toThrowError(
+						"boom during snapshot"
+					)
+					explode = false
+					// The failed snapshot must not leave the draft finalized or
+					// return raw base values instead of child drafts
+					expect(isDraft(draft.a)).toBe(true)
+					expect(original(draft.a)).toBe(base.a)
+					draft.b = 3
+				},
+				p => patches.push(p)
+			)
+			expect(next).toEqual({a: {x: 2}, b: 3, bad: {y: 0}})
+			expect(patches).toHaveLength(1)
+			expect(patches[0].length).toBeGreaterThan(0)
+		})
+
+		it("Map snapshots never draft children and leave the base untouched", () => {
+			const child = {x: 1}
+			const base = new Map([["k", child]])
+			produce(base, draft => {
+				const childDraft = draft.get("k")
+				childDraft.x = 2
+				const snapshot = current(draft)
+				expect(isDraft(snapshot)).toBe(false)
+				expect(isDraft([...snapshot.values()][0])).toBe(false)
+				expect(snapshot).toEqual(new Map([["k", {x: 2}]]))
+				expect(base.get("k")).toBe(child)
+				expect(base.get("k").x).toBe(1)
+				expect(draft.get("k")).toBe(childDraft)
+				expect(draft.get("k").x).toBe(2)
+			})
+			expect(base.get("k").x).toBe(1)
 		})
 
 		it("handles simple class", () => {
