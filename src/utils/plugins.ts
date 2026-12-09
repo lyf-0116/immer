@@ -36,6 +36,18 @@ export type MapSetPlugin = {
 	fixSetContents: (state: ImmerState) => void
 }
 
+// A single live iteration over a draft Set. `queue` is a snapshot taken when
+// the iterator is created; values added while iterating are appended once, so
+// every entry is visited exactly once without risking an endless loop.
+export interface SetIteration {
+	queue: any[]
+	index: number
+	done: boolean
+	// Entries already scheduled for this iteration, giving O(1) duplicate
+	// detection when values are added during traversal.
+	seen: Set<any>
+}
+
 export type ArrayMethodsPlugin = {
 	createMethodInterceptor: (state: ProxyArrayState, method: string) => Function
 	isArrayOperationMethod: (method: string) => boolean
@@ -90,6 +102,15 @@ export interface SetState extends ImmerBaseState {
 	copy_: AnySet | undefined
 	base_: AnySet
 	drafts_: Map<any, Drafted> // maps the original value to the draft value in the new set
+	// Position of every base entry (indexed by both the original value and its
+	// draft), used to restore base entries to their original insertion order
+	// after a delete/re-add. Built lazily on first mutation.
+	baseOrder_?: Map<any, number>
+	// True when `copy_` contains base entries that were re-added after deletion;
+	// the copy is reordered lazily on the next read/finalize.
+	orderDirty_?: boolean
+	// Live iterators created on the draft; notified when a value is added.
+	iterators_?: Set<SetIteration>
 	revoked_: boolean
 	draft_: Drafted<AnySet, SetState>
 }

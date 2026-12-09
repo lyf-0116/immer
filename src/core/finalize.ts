@@ -21,7 +21,9 @@ import {
 	prepareCopy,
 	getFinalValue,
 	getValue,
+	is,
 	ProxyArrayState,
+	AnyMap,
 	getArchtype
 } from "../internal"
 
@@ -93,11 +95,120 @@ function finalize(rootScope: ImmerScope, value: any) {
 			}
 		}
 
+		// Object/array parents cache child drafts in their copies but do not
+		// track Map/Set children through finalization callbacks. Settle those
+		// children now (collapsing unchanged ones back to their base and
+		// rewriting the parent's cached reference) before this state is itself
+		// collapsed or its copy is read.
+		finalizeNestedMapSetChildren(state, rootScope)
+
+		// A Map/Set draft may end up structurally identical to its base (e.g.
+		// every entry was cleared and re-added, or an entry was deleted and put
+		// back). Child drafts have now been finalized and the parent copy has
+		// been updated in place, so collapse such drafts back to the original
+		// reference (also suppressing spurious patches). Nested drafts are
+		// collapsed the same way through their own finalization callbacks.
+		collapseUnchangedMapSet(state)
+		if (!state.modified_) {
+			return state.base_
+		}
+
 		generatePatchesAndFinalize(state, rootScope)
+	}
+
+	// A Map/Set draft can already carry `finalized_` (reading it through an
+	// object/array parent marks it so via `current()`-style snapshotting), which
+	// skips the block above. Run the structural-identity check regardless so an
+	// unchanged draft still collapses back to its base reference.
+	if (state.type_ === ArchType.Map || state.type_ === ArchType.Set) {
+		collapseUnchangedMapSet(state)
+		if (!state.modified_) {
+			return state.base_
+		}
 	}
 
 	// By now the root copy has been fully updated throughout its tree
 	return state.copy_
+}
+
+// Returns a draft to its unmodified state when its finalized contents are
+// structurally equal to the base. Only Map and Set drafts are handled; object
+// and array drafts keep their existing copy-on-write semantics.
+function collapseUnchangedMapSet(state: ImmerState) {
+	if (
+		!state.modified_ ||
+		(state.type_ !== ArchType.Map && state.type_ !== ArchType.Set) ||
+		!state.copy_
+	) {
+		return
+	}
+
+	const {base_, copy_} = state
+	if (base_.size !== copy_.size) return
+
+	if (state.type_ === ArchType.Map) {
+		const copyMap = copy_ as AnyMap
+		for (const [key, value] of base_) {
+			if (!copyMap.has(key)) return
+			if (!is(value, getFinalValueOrSelf(copyMap.get(key)))) return
+		}
+	} else {
+		for (const value of base_) {
+			if (!copy_.has(value)) return
+		}
+	}
+
+	state.modified_ = false
+	markStateFinalized(state)
+
+	// Rewrite the reference held by the parent's copy right away. Object/array
+	// parents cache child drafts (or, after reading through them, their copies)
+	// and do not track Map/Set children through finalization callbacks, so
+	// without this the parent would keep a redundant copy reference and never
+	// regain structural identity with its base.
+	const parent = state.parent_
+	if (parent && state.key_ !== undefined && parent.copy_) {
+		set(parent.copy_, state.key_, base_, parent.type_)
+	}
+}
+
+function getFinalValueOrSelf(value: any) {
+	const childState = value?.[DRAFT_STATE]
+	return childState ? getFinalValue(childState) : value
+}
+
+// Settles every Map/Set draft contained in `parent`'s subtree while the parent
+// is being finalized. Object and array parents cache child drafts in their
+// copies but do not get finalization callbacks for Map/Set children, so without
+// this pass an unchanged nested Map/Set would keep a redundant copy reference.
+// Plain object/array ancestors do not block the walk, so containers at arbitrary
+// depth are reached. Drafts are registered children-first, hence the reverse
+// traversal, which finalizes leaves before their parents.
+function finalizeNestedMapSetChildren(
+	parent: ImmerState,
+	rootScope: ImmerScope
+) {
+	const drafts = rootScope.drafts_
+	for (let i = drafts.length - 1; i >= 0; i--) {
+		const child = drafts[i]
+		if (
+			!isSameScope(child, rootScope) ||
+			!isDescendantState(child, parent) ||
+			(child.type_ !== ArchType.Map && child.type_ !== ArchType.Set)
+		) {
+			continue
+		}
+		finalize(rootScope, child.draft_)
+	}
+}
+
+function isDescendantState(state: ImmerState, ancestor: ImmerState): boolean {
+	let current: ImmerState | undefined = state.parent_
+	while (current) {
+		if (current === ancestor) return true
+		current = current.parent_
+	}
+	return false
 }
 
 // we never freeze for a non-root scope; as it would prevent pruning for drafts inside wrapping objects

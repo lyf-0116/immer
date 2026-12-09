@@ -17,7 +17,8 @@ import {
 	each,
 	getValue,
 	PluginMapSet,
-	handleCrossReference
+	handleCrossReference,
+	SetIteration
 } from "../internal"
 
 // Feature-detect `Iterator.from` (added in ES2025) without augmenting the
@@ -27,9 +28,8 @@ import {
 // while keeping the runtime feature detect accurate. (#1273)
 const _globalIterator = (globalThis as any).Iterator as
 	| undefined
-	| { from: <T>(iterable: Iterator<T>) => IterableIterator<T> }
-const hasIteratorFrom =
-	typeof _globalIterator?.from === "function"
+	| {from: <T>(iterable: Iterator<T>) => IterableIterator<T>}
+const hasIteratorFrom = typeof _globalIterator?.from === "function"
 
 export function enableMapSet() {
 	class DraftMap extends Map {
@@ -226,6 +226,9 @@ export function enableMapSet() {
 				base_: target,
 				draft_: this,
 				drafts_: new Map(),
+				baseOrder_: undefined,
+				orderDirty_: false,
+				iterators_: undefined,
 				revoked_: false,
 				isManual_: false,
 				assigned_: undefined,
@@ -236,7 +239,7 @@ export function enableMapSet() {
 		get size(): number {
 			const state: SetState = this[DRAFT_STATE]
 			assertUnrevoked(state)
-			return latest(state).size
+			return state.copy_ ? state.copy_.size : state.base_.size
 		}
 
 		has(value: any): boolean {
@@ -255,54 +258,65 @@ export function enableMapSet() {
 		add(value: any): any {
 			const state: SetState = this[DRAFT_STATE]
 			assertUnrevoked(state)
-			if (!this.has(value)) {
-				prepareSetCopy(state)
-				markChanged(state)
-				state.copy_!.add(value)
-				handleCrossReference(state, value, value)
+			// Membership checks stay O(1); ordering is normalized lazily on the
+			// next read/finalize, so a long sequence of writes cannot degrade.
+			if (setHas(state, value)) {
+				return this
 			}
+
+			prepareSetCopy(state)
+			markChanged(state)
+			if (getBaseIndex(state, value) !== undefined) state.orderDirty_ = true
+			state.copy_!.add(value)
+			handleCrossReference(state, value, value)
+			notifyIterators(state, value)
 			return this
 		}
 
 		delete(value: any): any {
-			if (!this.has(value)) {
+			const state: SetState = this[DRAFT_STATE]
+			assertUnrevoked(state)
+			if (!setHas(state, value)) {
 				return false
 			}
 
-			const state: SetState = this[DRAFT_STATE]
-			assertUnrevoked(state)
 			prepareSetCopy(state)
 			markChanged(state)
-			return (
-				state.copy_!.delete(value) ||
-				(state.drafts_.has(value)
-					? state.copy_!.delete(state.drafts_.get(value))
-					: /* istanbul ignore next */ false)
-			)
+			if (state.copy_!.delete(value)) {
+				return true
+			}
+			const draft = state.drafts_.get(value)
+			return draft !== undefined ? state.copy_!.delete(draft) : false
 		}
 
 		clear() {
 			const state: SetState = this[DRAFT_STATE]
 			assertUnrevoked(state)
-			if (latest(state).size) {
-				prepareSetCopy(state)
-				markChanged(state)
-				state.copy_!.clear()
-			}
+			const size = state.copy_ ? state.copy_.size : state.base_.size
+			if (!size) return
+			prepareSetCopy(state)
+			markChanged(state)
+			state.copy_!.clear()
+			state.orderDirty_ = false
 		}
 
 		values(): IterableIterator<any> {
 			const state: SetState = this[DRAFT_STATE]
 			assertUnrevoked(state)
 			prepareSetCopy(state)
-			return state.copy_!.values()
+			normalizeSetOrder(state)
+			return createSetIterator(state)
 		}
 
 		entries(): IterableIterator<[any, any]> {
-			const state: SetState = this[DRAFT_STATE]
-			assertUnrevoked(state)
-			prepareSetCopy(state)
-			return state.copy_!.entries()
+			const iterator = this.values()
+			return iteratorFrom({
+				next: () => {
+					const result = iterator.next()
+					if (result.done) return result
+					return {done: false, value: [result.value, result.value]}
+				}
+			})
 		}
 
 		keys(): IterableIterator<any> {
@@ -335,16 +349,124 @@ export function enableMapSet() {
 		if (!state.copy_) {
 			// create drafts for all entries to preserve insertion order
 			state.copy_ = new Set()
+			state.baseOrder_ = new Map()
 			state.base_.forEach(value => {
 				if (isDraftable(value)) {
 					const draft = createProxy(state.scope_, value, state, value)
 					state.drafts_.set(value, draft)
 					state.copy_!.add(draft)
+					state.baseOrder_!.set(value, state.baseOrder_!.size)
+					state.baseOrder_!.set(draft, state.baseOrder_!.size - 1)
 				} else {
 					state.copy_!.add(value)
+					state.baseOrder_!.set(value, state.baseOrder_!.size)
 				}
 			})
 		}
+	}
+
+	function getBaseIndex(state: SetState, value: any): number | undefined {
+		if (!state.baseOrder_) return undefined
+		const index = state.baseOrder_.get(value)
+		if (index !== undefined) return index
+		const draft = state.drafts_.get(value)
+		return draft === undefined ? undefined : state.baseOrder_.get(draft)
+	}
+
+	// O(1) membership check that recognizes both a value and its draft.
+	function setHas(state: SetState, value: any): boolean {
+		if (!state.copy_) {
+			return state.base_.has(value)
+		}
+		if (state.copy_.has(value)) return true
+		const draft = state.drafts_.get(value)
+		return draft !== undefined && state.copy_.has(draft)
+	}
+
+	// Reorders `copy_` so base entries that were deleted and re-added return to
+	// their original position. Entries not present in the base stay in relative
+	// insertion order and are appended after the base entries. The merge walks
+	// the base once, so normalization is linear in the number of entries.
+	function normalizeSetOrder(state: SetState) {
+		if (!state.copy_ || !state.orderDirty_) return
+		state.orderDirty_ = false
+
+		const copy = state.copy_
+		const presentBaseValues = new Set()
+		const extraEntries: any[] = []
+		for (const value of copy) {
+			if (getBaseIndex(state, value) === undefined) {
+				extraEntries.push(value)
+			}
+		}
+		state.base_.forEach(baseValue => {
+			const draft = state.drafts_.get(baseValue)
+			if (copy.has(baseValue) || (draft !== undefined && copy.has(draft))) {
+				presentBaseValues.add(baseValue)
+			}
+		})
+		// Rebuild in place so any live iterator keeps observing the same Set
+		// instance when it checks whether a queued entry was removed.
+		copy.clear()
+		state.base_.forEach(baseValue => {
+			if (!presentBaseValues.has(baseValue)) return
+			// Base values may have been replaced by their drafts in the copy.
+			const draft = state.drafts_.get(baseValue)
+			const representative =
+				draft !== undefined && state.copy_!.has(draft) ? draft : baseValue
+			copy.add(representative)
+		})
+		for (const value of extraEntries) copy.add(value)
+	}
+
+	function notifyIterators(state: SetState, value: any) {
+		if (!state.iterators_) return
+		for (const iteration of state.iterators_) {
+			// Every value already scheduled (snapshot entries or values added
+			// earlier in the traversal) is skipped, so each entry is processed
+			// once. The check is O(1) thanks to the per-iteration `seen` set.
+			if (!iteration.done && !iteration.seen.has(value)) {
+				iteration.seen.add(value)
+				iteration.queue.push(value)
+			}
+		}
+	}
+
+	function createSetIterator(state: SetState): IterableIterator<any> {
+		normalizeSetOrder(state)
+		const iteration: SetIteration = {
+			queue: [...state.copy_!],
+			index: 0,
+			done: false,
+			seen: new Set(state.copy_!)
+		}
+		const iterators = (state.iterators_ ??= new Set())
+		iterators.add(iteration)
+
+		const iterator = iteratorFrom({
+			next: () => {
+				if (iteration.index >= iteration.queue.length) {
+					iteration.done = true
+					iterators.delete(iteration)
+					return {value: undefined, done: true}
+				}
+				// Skip entries removed from the draft while iteration was paused.
+				while (
+					iteration.index < iteration.queue.length &&
+					!state.copy_!.has(iteration.queue[iteration.index])
+				) {
+					iteration.index++
+				}
+				if (iteration.index >= iteration.queue.length) {
+					iteration.done = true
+					iterators.delete(iteration)
+					return {value: undefined, done: true}
+				}
+				const value = iteration.queue[iteration.index++]
+				return {value, done: false}
+			}
+		})
+		return iterator
 	}
 
 	function assertUnrevoked(state: any /*ES5State | MapState | SetState*/) {
@@ -352,9 +474,10 @@ export function enableMapSet() {
 	}
 
 	function fixSetContents(target: ImmerState) {
-		// For sets we clone before iterating, otherwise we can get in endless loop due to modifying during iteration, see #628
-		// To preserve insertion order in all cases we then clear the set
+		// Finalize draft entries and make sure base entries keep their original
+		// insertion order even after delete/re-add round-trips.
 		if (target.type_ === ArchType.Set && target.copy_) {
+			normalizeSetOrder(target as SetState)
 			const copy = new Set(target.copy_)
 			target.copy_.clear()
 			copy.forEach(value => {
