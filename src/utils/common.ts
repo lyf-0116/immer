@@ -216,6 +216,49 @@ export let getFinalValue = (state: ImmerState): any =>
 
 const arrayValues = Array[PROTOTYPE][Symbol.iterator]
 
+// Engines keep inline caches per source position, so a single shared spread
+// site goes megamorphic once more than a handful of object shapes flow
+// through it, making copies of large objects disproportionately slow.
+// Routing each object lineage through its own generated copier keeps every
+// spread site monomorphic: a copier is associated with the object it first
+// copied, and the association is forwarded to each copy it produces, so a
+// chain of produced states keeps reusing the same copier. The generated
+// body is always `{...value}`, which is correct for any input; the routing
+// only decides which copier is used, never what the copier does.
+const MAX_SHAPE_COPIERS = 4096
+const SHAPE_COPIER_MIN_KEYS = 32
+const shapeCopiers = new WeakMap<object, (value: any) => any>()
+let shapeCopierCount = 0
+let shapeCopiersDisabled = false
+
+function spreadCopy(base: any): any {
+	if (shapeCopiersDisabled) return {...base}
+	const routed = shapeCopiers.get(base)
+	if (routed !== undefined) {
+		const copy = routed(base)
+		shapeCopiers.set(copy, routed)
+		return copy
+	}
+	if (shapeCopierCount >= MAX_SHAPE_COPIERS) return {...base}
+	if (O.keys(base).length < SHAPE_COPIER_MIN_KEYS) return {...base}
+	let copier
+	try {
+		// A unique source per copier: engines key inline caches to the
+		// source, so identical sources would share one megamorphic cache.
+		copier = new Function("v", `return {...v}/*${shapeCopierCount}*/`) as any
+	} catch {
+		// `new Function` may be blocked (e.g. CSP); fall back to one
+		// shared spread site.
+		shapeCopiersDisabled = true
+		return {...base}
+	}
+	shapeCopierCount++
+	shapeCopiers.set(base, copier!)
+	const copy = copier!(base)
+	shapeCopiers.set(copy, copier!)
+	return copy
+}
+
 /*#__PURE__*/
 export function shallowCopy(base: any, strict: StrictMode) {
 	if (isMap(base)) {
@@ -270,7 +313,7 @@ export function shallowCopy(base: any, strict: StrictMode) {
 		// perform a sloppy copy
 		const proto = getPrototypeOf(base)
 		if (proto !== null && isPlain) {
-			return {...base} // assumption: better inner class optimization than the assign below
+			return spreadCopy(base) // assumption: better inner class optimization than the assign below
 		}
 		const obj = O.create(proto)
 		return O.assign(obj, base)
